@@ -52,7 +52,9 @@ export default function Document() {
     <Html lang="hu">
       <Head>
         <meta name="theme-color" content="#f6f7f9" />
-        <link rel="icon" href="/favicon.ico" />
+        <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48 64x64" />
+        <link rel="icon" type="image/png" sizes="512x512" href="/icon.png" />
+        <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
         {/* The transit Worker and the map tiles are needed before the app chunk has even loaded. */}
         <link rel="preconnect" href={WORKER_URL} crossOrigin="anonymous" />
         <link rel="preconnect" href="https://tiles.openfreemap.org" crossOrigin="anonymous" />
