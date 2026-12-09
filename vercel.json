@@ -4,7 +4,7 @@
   "installCommand": "bun install --frozen-lockfile",
   "buildCommand": "NEXT_PUBLIC_EMMA_GRAPHQL_URL=/api/emma bun run build",
   "outputDirectory": "out",
-  "regions": ["fra1"],
+  "regions": ["cdg1"],
   "functions": {
     "api/emma.ts": { "maxDuration": 30 }
   }
