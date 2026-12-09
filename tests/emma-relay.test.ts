@@ -194,3 +194,25 @@ test("the deployed function serves its own site and rejects other origins", asyn
     globalThis.fetch = original;
   }
 });
+
+test("a sporadic MÁV refusal is retried and never pauses other requests", async () => {
+  let calls = 0;
+  const upstream = mock(async () =>
+    ++calls <= 2 ? new Response("denied", { status: 403 }) : Response.json({ data: { vehiclePositions: [] } }),
+  );
+  const handler = createEmmaRelay({ origins: [origin], upstreamFetch: upstream });
+  const first = await handler(request());
+  expect(first.status).toBe(200);
+  expect(upstream).toHaveBeenCalledTimes(3);
+  const other = await handler(request(EMMA_QUERIES.stops, { ...variables, south: 47.46 }));
+  expect(other.status).toBe(200);
+});
+
+test("only a real MÁV rate limit pauses every request", async () => {
+  const upstream = mock(async () => new Response("slow down", { status: 429, headers: { "Retry-After": "5" } }));
+  const handler = createEmmaRelay({ origins: [origin], upstreamFetch: upstream });
+  expect((await handler(request())).status).toBe(502);
+  const paused = await handler(request(EMMA_QUERIES.stops));
+  expect(paused.status).toBe(429);
+  expect(Number(paused.headers.get("Retry-After"))).toBeLessThanOrEqual(5);
+});

@@ -31,6 +31,14 @@ const TTL: Record<EmmaOperation, number> = {
   walk7: 600_000,
   walk8: 600_000,
 };
+/** Waits (ms, plus up to the same again at random) before retrying a request MÁV refused with 403. */
+const REFUSAL_RETRIES = [250, 700, 1500];
+const pause = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal.aborted) return reject(new Error("aborted"));
+    const timer = setTimeout(resolve, ms);
+    signal.addEventListener("abort", () => (clearTimeout(timer), reject(new Error("aborted"))), { once: true });
+  });
 const MAX_BODY = 16_384,
   MAX_REPLY = 2_000_000;
 const record = (value: unknown): Record<string, unknown> =>
@@ -300,20 +308,34 @@ export function createEmmaRelay({
             isPlan(operation) || isWalk(operation) ? 20_000 : 6000,
           );
         try {
-          const upstream = await upstreamFetch(OFFICIAL_EMMA_URL, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Accept: "application/json",
-            },
-            body: JSON.stringify({ query: EMMA_QUERIES[operation], variables }),
-            signal: controller.signal,
-            redirect: "error",
-            cache: "no-store",
-          });
+          const call = () =>
+            upstreamFetch(OFFICIAL_EMMA_URL, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Accept: "application/json",
+              },
+              body: JSON.stringify({ query: EMMA_QUERIES[operation], variables }),
+              signal: controller.signal,
+              redirect: "error",
+              cache: "no-store",
+            });
+          let upstream = await call();
+          // MÁV's firewall sporadically refuses single requests from datacenter addresses (the deployed
+          // function) when several arrive together; the same request moments later succeeds. Retry a
+          // refusal briefly instead of failing it, and never turn one refusal into a pause for everyone.
+          for (const wait of REFUSAL_RETRIES) {
+            if (upstream.status !== 403) break;
+            await upstream.body?.cancel().catch(() => undefined);
+            await pause(wait + Math.random() * wait, controller.signal);
+            upstream = await call();
+          }
           if (!upstream.ok) {
-            if (upstream.status === 429 || upstream.status === 403)
-              cooldown = Date.now() + 60_000;
+            // Only a real rate limit pauses every MÁV request, for as long as MÁV asks (30 s by default).
+            if (upstream.status === 429) {
+              const asked = Number(upstream.headers.get("Retry-After"));
+              cooldown = Date.now() + (asked > 0 ? Math.min(asked, 120) : 30) * 1000;
+            }
             return {
               body: JSON.stringify({
                 error: `MÁV upstream unavailable (${upstream.status})`,
