@@ -30,6 +30,8 @@ Only public MÁV data is cached: endpoint TTLs, at most 60 entries / two million
 
 ## Production
 
-This server is **not** bundled into `out/` and is not a Next API route. The static site can use a separately hosted, approved adapter by building with `NEXT_PUBLIC_EMMA_GRAPHQL_URL=https://your-adapter.example/graphql`. Configuring a URL does not deploy or prove upstream access. Keep the local loopback binding for development; public deployment needs a deliberate host, HTTPS, allowed origins and appropriate public-service limits. Never deploy the static site with a localhost adapter URL.
+On Vercel, `api/emma.ts` deploys the same handler (`relay.ts`) as a Vercel Function at `/api/emma` beside the static export, and `vercel.json` builds the site with `NEXT_PUBLIC_EMMA_GRAPHQL_URL=/api/emma`. It accepts browser requests only from the site's own origin (preview and production hosts alike), has no `/health` route and keeps every contract limit above; its caches and limits are per function instance. Whether MÁV answers Vercel's servers can only be confirmed on a deployment.
+
+The local server is **not** bundled into `out/` and is not a Next API route. The static site can use a separately hosted, approved adapter by building with `NEXT_PUBLIC_EMMA_GRAPHQL_URL=https://your-adapter.example/graphql`. Configuring a URL does not deploy or prove upstream access. Keep the local loopback binding for development; public deployment needs a deliberate host, HTTPS, allowed origins and appropriate public-service limits. Never deploy the static site with a localhost adapter URL.
 
 Direct browser requests without an adapter still depend on MÁV enabling CORS. `mode: no-cors` cannot make the response readable. Hiding availability warnings cannot restore the missing data.

@@ -168,3 +168,29 @@ test("planner queries accept coordinates in Hungary and a near date only", async
   expect(() => validateOperation(Q.plan, { ...ok, date: "2020-01-01" })).toThrow();
   expect(() => validateOperation(Q.plan, { ...ok, time: "25:00:00" })).toThrow();
 });
+
+test("the deployed function serves its own site and rejects other origins", async () => {
+  const { POST } = await import("../api/emma");
+  const upstream = mock(async (_url: string) => Response.json({ data: { vehiclePositions: [] } }));
+  const original = globalThis.fetch;
+  globalThis.fetch = upstream as unknown as typeof fetch;
+  try {
+    const call = (from: string, path = "/api/emma") =>
+      POST(
+        new Request(`https://bmenetrend.vercel.app${path}`, {
+          method: "POST",
+          headers: { Origin: from, Host: "bmenetrend.vercel.app", "Content-Type": "application/json" },
+          body: JSON.stringify({ query: EMMA_QUERIES.vehicles, variables }),
+        }),
+      );
+    const own = await call("https://bmenetrend.vercel.app");
+    expect(own.status).toBe(200);
+    expect(own.headers.get("Access-Control-Allow-Origin")).toBe("https://bmenetrend.vercel.app");
+    expect((await call("https://evil.example")).status).toBe(403);
+    expect((await call("https://bmenetrend.vercel.app", "/graphql")).status).toBe(404);
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(String(upstream.mock.calls[0]?.[0])).toBe(OFFICIAL_EMMA_URL);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
