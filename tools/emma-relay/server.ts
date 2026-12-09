@@ -18,7 +18,7 @@ export const RELAY_IDENTITY = {
 };
 
 /** The local development adapter: `/graphql` and `/health`, for the given frontend origins. */
-export const createEmmaRelay = (options: { origins: string[]; upstreamFetch?: (input: string, init: RequestInit) => Promise<Response> }) =>
+export const createEmmaRelay = (options: Omit<Parameters<typeof createRelay>[0], "identity" | "path" | "sameOrigin">) =>
   createRelay({ ...options, identity: RELAY_IDENTITY });
 
 if (import.meta.main) {

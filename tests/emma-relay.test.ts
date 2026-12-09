@@ -195,17 +195,33 @@ test("the deployed function serves its own site and rejects other origins", asyn
   }
 });
 
-test("a sporadic MÁV refusal is retried and never pauses other requests", async () => {
+test("a MÁV refusal is retried once, later, and never pauses other requests", async () => {
   let calls = 0;
   const upstream = mock(async () =>
-    ++calls <= 2 ? new Response("denied", { status: 403 }) : Response.json({ data: { vehiclePositions: [] } }),
+    ++calls === 1 ? new Response("denied", { status: 403 }) : Response.json({ data: { vehiclePositions: [] } }),
   );
-  const handler = createEmmaRelay({ origins: [origin], upstreamFetch: upstream });
-  const first = await handler(request());
-  expect(first.status).toBe(200);
-  expect(upstream).toHaveBeenCalledTimes(3);
-  const other = await handler(request(EMMA_QUERIES.stops, { ...variables, south: 47.46 }));
-  expect(other.status).toBe(200);
+  const handler = createEmmaRelay({ origins: [origin], upstreamFetch: upstream, refusalRetry: 5, calmGap: 5 });
+  expect((await handler(request())).status).toBe(200);
+  expect(upstream).toHaveBeenCalledTimes(2);
+  expect((await handler(request(EMMA_QUERIES.stops, { ...variables, south: 47.46 }))).status).toBe(200);
+});
+
+test("a queued adapter never lets a burst reach MÁV at once", async () => {
+  let running = 0,
+    peak = 0;
+  const upstream = mock(async () => {
+    peak = Math.max(peak, ++running);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    running--;
+    return Response.json({ data: { stopsByBbox: [] } });
+  });
+  const handler = createEmmaRelay({ origins: [origin], upstreamFetch: upstream, upstreamConcurrency: 2, upstreamGap: 5 });
+  const replies = await Promise.all(
+    Array.from({ length: 8 }, (_, index) => handler(request(EMMA_QUERIES.stops, { ...variables, south: 47.4 + index / 100 }))),
+  );
+  expect(replies.every((reply) => reply.status === 200)).toBe(true);
+  expect(upstream).toHaveBeenCalledTimes(8);
+  expect(peak).toBeLessThanOrEqual(2);
 });
 
 test("only a real MÁV rate limit pauses every request", async () => {

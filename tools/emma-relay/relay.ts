@@ -31,8 +31,11 @@ const TTL: Record<EmmaOperation, number> = {
   walk7: 600_000,
   walk8: 600_000,
 };
-/** Waits (ms, plus up to the same again at random) before retrying a request MÁV refused with 403. */
-const REFUSAL_RETRIES = [250, 700, 1500];
+/** One retry of a request MÁV refused with 403, after this wait (ms) plus up to the same again at random. */
+const REFUSAL_RETRY = 1500;
+/** After a refusal, upstream starts stay at least this far apart (ms) for [CALM_FOR]. */
+const CALM_GAP = 1000,
+  CALM_FOR = 20_000;
 const pause = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
     if (signal.aborted) return reject(new Error("aborted"));
@@ -192,6 +195,10 @@ export function createEmmaRelay({
   path = "/graphql",
   sameOrigin = false,
   identity,
+  upstreamConcurrency = 6,
+  upstreamGap = 0,
+  refusalRetry = REFUSAL_RETRY,
+  calmGap = CALM_GAP,
 }: {
   origins: string[];
   upstreamFetch?: (input: string, init: RequestInit) => Promise<Response>;
@@ -201,6 +208,16 @@ export function createEmmaRelay({
   sameOrigin?: boolean;
   /** Served at `/health` (the local launcher's compatibility check); no health route without it. */
   identity?: Record<string, unknown>;
+  /**
+   * Upstream calls running at once, and the minimum time (ms) between their starts. MÁV's firewall
+   * bans a datacenter address for minutes after a burst, so the deployed function queues its calls;
+   * further requests wait for a slot (within their timeout) instead of all reaching MÁV together.
+   */
+  upstreamConcurrency?: number;
+  upstreamGap?: number;
+  /** Tests shorten the refusal retry wait and the calmer spacing after a refusal. */
+  refusalRetry?: number;
+  calmGap?: number;
 }) {
   const allowed = new Set(origins);
   const cache = new Map<string, { body: string; until: number }>();
@@ -211,7 +228,23 @@ export function createEmmaRelay({
   let cacheSize = 0,
     times: number[] = [],
     inFlight = 0,
+    running = 0,
+    lastStart = 0,
+    refusedAt = 0,
     cooldown = 0;
+  /** Waits for an upstream slot (concurrency and start spacing); the caller releases it. */
+  const slot = async (signal: AbortSignal) => {
+    for (;;) {
+      const gap = Date.now() - refusedAt < CALM_FOR ? Math.max(upstreamGap, calmGap) : upstreamGap;
+      const wait = lastStart + gap - Date.now();
+      if (running < upstreamConcurrency && wait <= 0) {
+        running++;
+        lastStart = Date.now();
+        return;
+      }
+      await pause(Math.max(wait, 40), signal);
+    }
+  };
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url),
       origin = request.headers.get("Origin");
@@ -293,7 +326,8 @@ export function createEmmaRelay({
         headers.set("Retry-After", "10");
         return error("Local adapter request limit", 429);
       }
-      if (inFlight >= 6) {
+      // A queued (deployed) adapter lets more requests wait for a slot than the local one runs at once.
+      if (inFlight >= (upstreamGap ? 16 : 6)) {
         // Momentary congestion (a slow national plan holds a slot): retry shortly, no global pause.
         headers.set("Retry-After", "1");
         return error("Local adapter busy", 429);
@@ -308,27 +342,34 @@ export function createEmmaRelay({
             isPlan(operation) || isWalk(operation) ? 20_000 : 6000,
           );
         try {
-          const call = () =>
-            upstreamFetch(OFFICIAL_EMMA_URL, {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                Accept: "application/json",
-              },
-              body: JSON.stringify({ query: EMMA_QUERIES[operation], variables }),
-              signal: controller.signal,
-              redirect: "error",
-              cache: "no-store",
-            });
+          const call = async () => {
+            await slot(controller.signal);
+            try {
+              return await upstreamFetch(OFFICIAL_EMMA_URL, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Accept: "application/json",
+                },
+                body: JSON.stringify({ query: EMMA_QUERIES[operation], variables }),
+                signal: controller.signal,
+                redirect: "error",
+                cache: "no-store",
+              });
+            } finally {
+              running--;
+            }
+          };
           let upstream = await call();
-          // MÁV's firewall sporadically refuses single requests from datacenter addresses (the deployed
-          // function) when several arrive together; the same request moments later succeeds. Retry a
-          // refusal briefly instead of failing it, and never turn one refusal into a pause for everyone.
-          for (const wait of REFUSAL_RETRIES) {
-            if (upstream.status !== 403) break;
+          // MÁV's firewall refuses requests from datacenter addresses (the deployed function) after a
+          // burst. Retry a refusal once, later and with calmer spacing for everyone, instead of failing
+          // it at once; never turn one refusal into a pause for all requests.
+          if (upstream.status === 403) {
+            refusedAt = Date.now();
             await upstream.body?.cancel().catch(() => undefined);
-            await pause(wait + Math.random() * wait, controller.signal);
+            await pause(refusalRetry + Math.random() * refusalRetry, controller.signal);
             upstream = await call();
+            if (upstream.status === 403) refusedAt = Date.now();
           }
           if (!upstream.ok) {
             // Only a real rate limit pauses every MÁV request, for as long as MÁV asks (30 s by default).
