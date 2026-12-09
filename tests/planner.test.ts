@@ -107,7 +107,7 @@ function fakeEmma(overrides: Partial<PlannerBackend> = {}): PlannerBackend & { c
     ...overrides,
   };
 }
-function fakeBkk(answer: (ready: number) => ReturnType<typeof plan> | Promise<never>, headroom = 8): BkkPlannerSource & { calls: number } {
+function fakeBkk(answer: (ready: number) => ReturnType<typeof plan> | Promise<ReturnType<typeof plan>>, headroom = 8): BkkPlannerSource & { calls: number } {
   const source = {
     calls: 0,
     plan: async (_f: PlanPlace, _t: PlanPlace, ready: number) => {
@@ -402,4 +402,30 @@ test("BKK plan-trip: compact request, unsupported agencies are rejected (EMMA ne
   expect(urls[0]).toContain("mode=BUS%2CCOACH%2CWALK");
   expect(urls[0]).toContain("fromPlace=De%C3%A1k+t%C3%A9r%3A%3A47.49790%2C19.04020");
   void itinerary;
+});
+
+test("BkkFirst: EMMA starts beside a slow BKK search; a healthy BKK answer still wins", async () => {
+  const ready = Date.now();
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const national = trip("emma", [leg("RAIL", ready + 5 * MIN, 30, "S10")]);
+  let emmaStarted = 0;
+  let emmaAborted = false;
+  const emma = fakeEmma({
+    routes: async (_f, _t, _r, _b, inner) => {
+      emmaStarted = Date.now();
+      inner.addEventListener("abort", () => (emmaAborted = true));
+      await sleep(60);
+      return [national];
+    },
+  });
+  // BKK is slow and empty: EMMA started after the 20 ms hedge, long before BKK gave up.
+  const slowEmpty = new BkkFirstPlannerBackend(emma, fakeBkk(() => sleep(80).then(() => plan([]))), 5000, Date.now, 20);
+  const began = Date.now();
+  expect((await slowEmpty.routes(place("A", A), place("B", B), ready, false, signal())).map((t) => t.id)).toEqual(["emma"]);
+  expect(emmaStarted - began).toBeLessThan(70);
+  // BKK is slow but healthy: its answer is used and the speculative EMMA search is cancelled.
+  const bus = trip("bkk", [leg("BUS", ready + 2 * MIN, 10, "5", { source: "BKK API" })]);
+  const slowHealthy = new BkkFirstPlannerBackend(emma, fakeBkk(() => sleep(40).then(() => plan([bus]))), 5000, Date.now, 20);
+  expect((await slowHealthy.routes(place("A", A), place("C", C), ready, false, signal())).map((t) => t.id)).toEqual(["bkk"]);
+  expect(emmaAborted).toBe(true);
 });

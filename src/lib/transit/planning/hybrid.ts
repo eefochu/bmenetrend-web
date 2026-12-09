@@ -53,7 +53,8 @@ export class HybridTripPlanner {
   constructor(
     private backend: PlannerBackend,
     private localSettleMillis = 500,
-    private searchTimeoutMillis = 10_000,
+    // Android's 10 s, plus room for the web's MÁV relay hop and queue: EMMA's national plan alone takes ~7 s.
+    private searchTimeoutMillis = 14_000,
   ) {}
 
   async plan(

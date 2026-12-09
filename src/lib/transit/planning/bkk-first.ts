@@ -68,6 +68,8 @@ export class BkkFirstPlannerBackend implements PlannerBackend {
     private bkk: BkkPlannerSource = workerPlannerSource,
     private bkkTimeoutMillis = 5_000,
     private clock: () => number = Date.now,
+    /** EMMA starts beside a BKK search still running after this long (web; see search()). */
+    private hedgeMillis = 1_500,
   ) {}
 
   clearRouteCache() {
@@ -90,8 +92,24 @@ export class BkkFirstPlannerBackend implements PlannerBackend {
     const key = `${from.position.lat},${from.position.lon}>${to.position.lat},${to.position.lon}:${busesOnly}:${enrich}`;
     const cached = this.cachedRoutes(key, ready);
     if (cached) return cached;
-    const primary = await this.bkkRoutes(from, to, ready, busesOnly, signal);
+    // A slow BKK answer (long national journeys take BKK's planner 4-6 s) must not leave EMMA, which itself
+    // needs ~7 s, too little of the search window: after [hedgeMillis] EMMA starts alongside BKK. A healthy
+    // BKK answer still wins and cancels it; otherwise the EMMA answer is already on its way.
+    const nationalController = new AbortController();
+    const stopNational = () => nationalController.abort();
+    signal.addEventListener("abort", stopNational, { once: true });
+    let nationalSearch: Promise<Itinerary[]> | null = null;
+    const startNational = () => (nationalSearch ??= this.emma.routes(from, to, ready, busesOnly, nationalController.signal));
+    const hedge = setTimeout(() => void startNational().catch(() => undefined), this.hedgeMillis);
+    let primary: BkkPlanResult | null;
+    try {
+      primary = await this.bkkRoutes(from, to, ready, busesOnly, signal);
+    } finally {
+      clearTimeout(hedge);
+    }
     if (primary?.itineraries.length && primary.rejected === 0) {
+      stopNational();
+      signal.removeEventListener("abort", stopNational);
       const rows = primary.itineraries;
       if (!enrich) return this.remember(key, ready, rows);
       // Both improvements are bounded and run together, so they add at most one timeout.
@@ -104,12 +122,14 @@ export class BkkFirstPlannerBackend implements PlannerBackend {
     const supplied = primary?.itineraries ?? [];
     let national: Itinerary[];
     try {
-      national = await this.emma.routes(from, to, ready, busesOnly, signal);
+      national = await startNational();
     } catch (error) {
       if (signal.aborted) throw aborted();
       if (!supplied.length) throw error;
       // EMMA is down: BKK's usable itineraries are still a real (partial) answer.
       return this.remember(key, ready, supplied);
+    } finally {
+      signal.removeEventListener("abort", stopNational);
     }
     const rows = combine(supplied, national);
     return rows.length ? this.remember(key, ready, rows) : rows;
