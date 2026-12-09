@@ -12,6 +12,7 @@ import TransitMap from "~/components/map/transit-map";
 import { CookieIconButton, Icon } from "~/components/ui";
 import { mapStyleUrl, sheetPeekHeight } from "~/lib/map-config";
 import { distanceMeters } from "~/lib/places";
+import { INITIAL_VIEW, queryArea } from "~/lib/transit/query-area";
 import { boards, routeVehicles, stopsAt, tripVehicle, vehiclesAt, knownStops } from "~/lib/transit/client";
 import { departureVehicle } from "~/lib/transit/departure-navigation";
 import { localNetwork, localStopsNear, localVehicles, nearLocalNetwork } from "~/lib/transit/local";
@@ -51,6 +52,12 @@ import { SearchScreen } from "./search-screen";
 /** Zoomed out further, "nearby" would be whatever lies near the map centre: keep the last selection. */
 const NEARBY_MIN_ZOOM = 11;
 
+/**
+ * Coalesces map query changes. The map reports only settled cameras (moveend) and the query circle
+ * changes only when the view leaves it, so a short wait suffices (TransitViewModel's 150 ms).
+ */
+const MAP_DEBOUNCE = 150;
+
 /** Above this map width the departures panel docks at the side, as a desktop layout. */
 const DOCKED_WIDTH = 900;
 
@@ -88,51 +95,73 @@ export function MapScreen({
   const [nearestRequested, setNearestRequested] = useState(false);
   const [locateQueued, setLocateQueued] = useState(false);
 
-  const [area, setArea] = useState({
-    lat: 47.473,
-    lon: 18.825,
-    radius: 4000,
-    zoom: 13.2,
-  });
-  const areaKey = `${area.lat}:${area.lon}:${area.radius}`;
+  const [selectedStop, setSelectedStop] = useState<Stop | null>(null);
+  const [nearestStopId, setNearestStopId] = useState("");
+  const [selectedVehicle, setSelectedVehicle] = useState<Vehicle | null>(null);
+  const [selectedRoute, setSelectedRoute] = useState<Route | null>(null);
+  const [tripId, setTripId] = useState("");
+  const [selectedDeparture, setSelectedDeparture] = useState<Departure | null>(
+    null,
+  );
+  const [journey, setJourney] = useState<Snapshot<Journey> | null>(null);
+  const focusedRouteId =
+    selectedRoute?.id ??
+    selectedVehicle?.route?.id ??
+    (tripId ? selectedDeparture?.route.id : undefined) ??
+    journey?.value.routeId;
+  const workerRouteFocused = !!focusedRouteId && !/^(?:emma|local):/.test(focusedRouteId);
+  const [area, setArea] = useState(INITIAL_VIEW);
+  // Requests use a sticky, grid-snapped query circle (BkkWorkerRepository.queryArea): it changes only
+  // when the view leaves it, so panning and zooming within it reuse one URL (and its caches and polls).
+  const [query, setQuery] = useState(() => queryArea(null, area));
+  const onViewportChanged = useCallback((next: typeof area) => {
+    setArea(next);
+    setQuery((current) => queryArea(current, next));
+  }, []);
+  const areaKey = `${query.lat}:${query.lon}:${query.radius}`;
   const stopResource = useRemote(
     `stops:${areaKey}`,
-    (signal) => stopsAt(area, area.radius, signal),
+    (signal) => stopsAt(query, query.radius, signal),
     {
       // TransitViewModel.NEARBY_MIN_ZOOM: nearby boards (and so the stops they need) follow the map from 11.
       active: active && !searchOpen && area.zoom >= NEARBY_MIN_ZOOM,
       interval: 300_000,
-      debounce: 350,
+      debounce: MAP_DEBOUNCE,
+      leading: true,
       keepPrevious: true,
     },
   );
   const vehicleResource = useRemote(
     `vehicles:${areaKey}`,
-    (signal) => vehiclesAt(area, area.radius, signal),
+    (signal) => vehiclesAt(query, query.radius, signal),
     {
-      active: active && !searchOpen && area.zoom >= 9,
+      // A highlighted Worker line shows only its own vehicles, which vehicles-for-route already polls.
+      active: active && !searchOpen && area.zoom >= 9 && !workerRouteFocused,
       interval: 10_000,
-      debounce: 350,
+      debounce: MAP_DEBOUNCE,
+      leading: true,
       keepPrevious: true,
     },
   );
   const emmaStopResource = useRemote(
     `emma-stops:${areaKey}`,
-    (signal) => emmaStops(area, signal),
+    (signal) => emmaStops(query, signal),
     {
       active: active && !searchOpen && area.zoom >= 9,
       interval: 300_000,
-      debounce: 400,
+      debounce: MAP_DEBOUNCE,
+      leading: true,
       keepPrevious: true,
     },
   );
   const emmaVehicleResource = useRemote(
     `emma-vehicles:${areaKey}`,
-    (signal) => emmaVehicles(area, signal),
+    (signal) => emmaVehicles(query, signal),
     {
       active: active && !searchOpen && area.zoom >= 7,
       interval: 15_000,
-      debounce: 400,
+      debounce: MAP_DEBOUNCE,
+      leading: true,
       keepPrevious: true,
     },
   );
@@ -152,27 +181,27 @@ export function MapScreen({
     keepPrevious: true,
   });
   const now = useClock();
+  const localStopsShown = !!local && area.zoom >= NEARBY_MIN_ZOOM;
   const stops = useMemo(
     () =>
       mergeStops(
-        // The loaded area (possibly the previous one while panning) plus already known stops of the new
-        // area, so markers never blank out between requests.
+        // The loaded query area (possibly the previous one while the next loads) plus already known
+        // stops in it, so markers never blank out between requests. Recomputed only when the query
+        // circle or its data change, not on every pan, so the map does not re-upload every stop.
         [
           ...new Map(
             [
               ...knownStops().filter(
-                (stop) =>
-                  distanceMeters({ lat: area.lat, lon: area.lon }, stop.position) <
-                  area.radius,
+                (stop) => distanceMeters(query, stop.position) < query.radius,
               ),
               ...(stopResource.data?.value ?? []),
-              ...(local && area.zoom >= NEARBY_MIN_ZOOM ? localStopsNear(local, area, area.radius) : []),
+              ...(localStopsShown && local ? localStopsNear(local, query, query.radius) : []),
             ].map((stop) => [stop.id, stop]),
           ).values(),
         ],
         emmaStopResource.data?.value ?? [],
       ),
-    [stopResource.data, emmaStopResource.data, local, area],
+    [stopResource.data, emmaStopResource.data, local, localStopsShown, query],
   );
   const vehicles = useMemo(
     () =>
@@ -182,15 +211,6 @@ export function MapScreen({
       ].filter((vehicle) => now - vehicle.observedAt < 180_000),
     [vehicleResource.data, emmaVehicleResource.data, localVehicleResource.data, nearLocal, now],
   );
-  const [selectedStop, setSelectedStop] = useState<Stop | null>(null);
-  const [nearestStopId, setNearestStopId] = useState("");
-  const [selectedVehicle, setSelectedVehicle] = useState<Vehicle | null>(null);
-  const [selectedRoute, setSelectedRoute] = useState<Route | null>(null);
-  const [tripId, setTripId] = useState("");
-  const [selectedDeparture, setSelectedDeparture] = useState<Departure | null>(
-    null,
-  );
-  const [journey, setJourney] = useState<Snapshot<Journey> | null>(null);
   // TransitViewModel.departureVehicleJob: a departure whose vehicle is not on the map yet asks the
   // Worker which vehicle runs its trip. Any other navigation aborts it, so a late answer never opens a vehicle.
   const departureLookup = useRef<AbortController | null>(null);
@@ -253,15 +273,10 @@ export function MapScreen({
     () => (journey ? journeyStops(journey.value) : stops),
     [journey, stops],
   );
-  const focusedRouteId =
-    selectedRoute?.id ??
-    selectedVehicle?.route?.id ??
-    (tripId ? selectedDeparture?.route.id : undefined) ??
-    journey?.value.routeId;
   // The highlighted line's own vehicles, whatever the zoom or map area (Worker-served lines only;
   // MÁV-only `emma:` lines keep the area vehicles).
   const routeVehicleResource = useRemote(
-    focusedRouteId && !/^(?:emma|local):/.test(focusedRouteId) ? `route-vehicles:${focusedRouteId}` : "",
+    workerRouteFocused ? `route-vehicles:${focusedRouteId}` : "",
     (signal) => routeVehicles(focusedRouteId!, signal),
     { active: active && !searchOpen, interval: 10_000, keepPrevious: false },
   );
@@ -551,7 +566,7 @@ export function MapScreen({
         lines={lines}
         focusPoint={selectedStop?.position ?? selectedVehicle?.position}
         focused={routeView}
-        onViewportChanged={setArea}
+        onViewportChanged={onViewportChanged}
         onStopSelected={chooseStop}
         onVehicleSelected={chooseVehicle}
       />

@@ -1,6 +1,11 @@
 import dynamic from "next/dynamic";
 import Head from "next/head";
 
+import { warmInitialMap } from "~/lib/transit/warm";
+
+// The first map view's stops and vehicles load while the app chunk below is still downloading.
+warmInitialMap();
+
 // The app reads browser-only state (theme, storage, location) and MapLibre needs WebGL: render it
 // on the client only, behind a background that already matches the theme.
 const AppShell = dynamic(() => import("~/components/app/app-shell"), {

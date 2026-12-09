@@ -15,6 +15,7 @@ import type { Stop, Vehicle } from "~/lib/transit/model";
 import { distanceMeters } from "~/lib/places";
 import {
   updateTransitLayers,
+  preloadVehicleIcons,
   VEHICLE_LAYERS,
   STOP_LAYERS,
   TRANSIT_HIT_LAYERS,
@@ -27,6 +28,12 @@ import {
 import { MIN_REACH, needsZoom, resolveTap, stopDiameter, type TapTarget } from "./map-tap";
 import { attachStyleImages } from "./style-images";
 import { routeCamera } from "./route-camera";
+import {
+  enableTileRelay,
+  resetTileRelay,
+  rewriteTileUrl,
+  shouldFallbackToTileRelay,
+} from "./tile-relay";
 
 setWorkerUrl(`/maplibre/maplibre-gl-worker.mjs?v=${getVersion()}`);
 
@@ -150,6 +157,7 @@ export default function TransitMap({
         container: container.current,
         ...INITIAL_CAMERA,
         style: initialStyle.current,
+        transformRequest: (url) => ({ url: rewriteTileUrl(url) }),
         attributionControl: false,
         locale: { "Map.Title": t.mapLabel },
       });
@@ -164,8 +172,26 @@ export default function TransitMap({
     // waking from sleep) is retried by MapLibre on the next render and must not cover the map.
     // Idle also fires after failed requests; retain the retry action on failure.
     let loadFailed = false;
+    let switchingToRelay = false;
     mapSettled.current = false;
     map.on("error", (event) => {
+      if (switchingToRelay) return;
+      const sourceId = (event as { sourceId?: string }).sourceId;
+      if (
+        shouldFallbackToTileRelay({
+          settled: mapSettled.current,
+          sourceId,
+          online: typeof navigator === "undefined" ? true : navigator.onLine,
+        })
+      ) {
+        enableTileRelay();
+        switchingToRelay = true;
+        loadFailed = false;
+        styleReady.current = false;
+        mapSettled.current = false;
+        map.setStyle(appliedStyle.current, { diff: false });
+        return;
+      }
       if (mapSettled.current) {
         console.warn("Map resource failed", event.error);
         return;
@@ -179,8 +205,10 @@ export default function TransitMap({
       setStatus("ready");
     });
     map.on("style.load", () => {
+      switchingToRelay = false;
       loadFailed = false;
       styleReady.current = true;
+      preloadVehicleIcons(map);
       setStyleRevision((value) => value + 1);
     });
     const report = () => {
@@ -545,6 +573,7 @@ export default function TransitMap({
                 type="button"
                 className="button button-outlined"
                 onClick={() => {
+                  resetTileRelay();
                   appliedStyle.current = styleUrl;
                   setStatus("loading");
                   setAttempt((value) => value + 1);

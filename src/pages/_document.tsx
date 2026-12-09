@@ -1,4 +1,5 @@
 import { Head, Html, Main, NextScript } from "next/document";
+import { WORKER_URL } from "~/lib/transit/worker-url";
 
 // Keep in sync with the <Icon> names used in src/components (Google Fonts requires alphabetical order).
 const ICONS = [
@@ -43,7 +44,8 @@ const ICONS = [
 ];
 
 // Applies the saved light/dark choice before first paint, so the page never flashes the other theme.
-const THEME_BOOTSTRAP = `try{var p=JSON.parse(localStorage.getItem("bmenetrend:preferences")||"{}");if(p.themeMode==="light"||p.themeMode==="dark")document.documentElement.dataset.theme=p.themeMode}catch(e){}`;
+// It also preloads the map style the app is about to request, so MapLibre finds it already loaded.
+const THEME_BOOTSTRAP = `var p={};try{p=JSON.parse(localStorage.getItem("bmenetrend:preferences")||"{}");if(p.themeMode==="light"||p.themeMode==="dark")document.documentElement.dataset.theme=p.themeMode}catch(e){}try{var d=p.themeMode==="dark"||(p.themeMode!=="light"&&matchMedia("(prefers-color-scheme: dark)").matches),l=document.createElement("link");l.rel="preload";l.as="fetch";l.crossOrigin="anonymous";l.href=d?"/map/google-dark.json":"/map/google-light.json";document.head.appendChild(l)}catch(e){}`;
 
 export default function Document() {
   return (
@@ -51,6 +53,9 @@ export default function Document() {
       <Head>
         <meta name="theme-color" content="#f6f7f9" />
         <link rel="icon" href="/favicon.ico" />
+        {/* The transit Worker and the map tiles are needed before the app chunk has even loaded. */}
+        <link rel="preconnect" href={WORKER_URL} crossOrigin="anonymous" />
+        <link rel="preconnect" href="https://tiles.openfreemap.org" crossOrigin="anonymous" />
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
         <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:wght@400..700&display=swap" />

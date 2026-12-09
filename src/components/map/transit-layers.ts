@@ -134,15 +134,7 @@ function arrowSprite(map: LibreMap, color: string) {
 }
 
 /** Android's source/layer ordering, sprite dimensions, offsets and zoom gates. No station name layer. */
-export function updateTransitLayers(
-  map: LibreMap,
-  stops: Stop[],
-  vehicles: Vehicle[],
-  selected: string,
-  lines: MapLine[],
-  /** StationSprite: direction arrows are white on the dark map, slate on the light one. */
-  dark = false,
-) {
+function sceneFor(map: LibreMap) {
   let scene = scenes.get(map);
   if (!scene) {
     scene = {
@@ -154,6 +146,51 @@ export function updateTransitLayers(
     };
     scenes.set(map, scene);
   }
+  return scene;
+}
+
+/** A vehicle marker PNG registered as a map image (loaded once per style), by its image id. */
+function vehicleIcon(map: LibreMap, scene: ReturnType<typeof sceneFor>, asset: string) {
+  const key = `bm-native:${asset}`;
+  if (!map.hasImage(key) && !scene.loading.has(key)) {
+    scene.loading.add(key);
+    void map
+      .loadImage(asset)
+      .then((image) => {
+        if (!map.hasImage(key) && map.getStyle())
+          map.addImage(key, image.data, { pixelRatio: 3 });
+      })
+      .catch(() => {
+        /* Map may have unmounted; do not turn asset cancellation into a map outage. */
+      })
+      .finally(() => scene.loading.delete(key));
+  }
+  return key;
+}
+
+/** Every vehicle marker image (VehicleMapScene's bitmaps), so the first live vehicles draw in one pass. */
+const VEHICLE_ASSETS = [
+  ...["bkk_bus", "tram", "trolley", "train", "volan_bus", "viabusz_bus", "kanyargo_bus", "homm_bus"].map(
+    (name) => `/transit/vehicle_${name}.png`,
+  ),
+  ...[1, 2, 3, 4].map((n) => `/transit/metro_m${n}.png`),
+  ...[5, 6, 7, 8, 9].map((n) => `/transit/hev_h${n}.png`),
+];
+export function preloadVehicleIcons(map: LibreMap) {
+  const scene = sceneFor(map);
+  VEHICLE_ASSETS.forEach((asset) => vehicleIcon(map, scene, asset));
+}
+
+export function updateTransitLayers(
+  map: LibreMap,
+  stops: Stop[],
+  vehicles: Vehicle[],
+  selected: string,
+  lines: MapLine[],
+  /** StationSprite: direction arrows are white on the dark map, slate on the light one. */
+  dark = false,
+) {
+  const scene = sceneFor(map);
   const primary =
     getComputedStyle(document.documentElement)
       .getPropertyValue("--md-sys-color-primary")
@@ -240,23 +277,7 @@ export function updateTransitLayers(
         );
     });
   }
-  const loadIcon = (asset: string) => {
-    const key = `bm-native:${asset}`;
-    if (!map.hasImage(key) && !scene.loading.has(key)) {
-      scene.loading.add(key);
-      void map
-        .loadImage(asset)
-        .then((image) => {
-          if (!map.hasImage(key) && map.getStyle())
-            map.addImage(key, image.data, { pixelRatio: 3 });
-        })
-        .catch(() => {
-          /* Map may have unmounted; do not turn asset cancellation into a map outage. */
-        })
-        .finally(() => scene.loading.delete(key));
-    }
-    return key;
-  };
+  const loadIcon = (asset: string) => vehicleIcon(map, scene, asset);
   const vehicleData: FeatureCollection<Point> = {
     type: "FeatureCollection",
     features: vehicles

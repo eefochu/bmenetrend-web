@@ -14,6 +14,7 @@ import {
   tripDetails,
   routeDetails,
   rememberStops,
+  peekBoard,
 } from "~/lib/transit/client";
 import {
   clock,
@@ -239,8 +240,9 @@ export function StopBoard({
   const resource = useRemote(
     `board:${stop.id}:${preferences.windowMinutes}`,
     (signal) => board(stop, preferences.windowMinutes, signal),
-    // A short debounce: quickly tapping through stops requests only the one that stays open.
-    { active, interval: 20_000, debounce: 200 },
+    // A short debounce: quickly tapping through stops requests only the one that stays open. A board
+    // the nearby list, favourites or an earlier visit just loaded shows at once.
+    { active, interval: 20_000, debounce: 200, peek: () => peekBoard(stop, preferences.windowMinutes) },
   );
   const rows = useMemo(
     () =>

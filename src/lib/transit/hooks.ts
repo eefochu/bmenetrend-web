@@ -15,12 +15,22 @@ export function useRemote<T>(
      * the stop and vehicle markers while the next area is requested).
      */
     keepPrevious?: boolean;
+    /**
+     * Already loaded data for a new key (no request), shown at once while the request runs. It keeps its
+     * own timestamp, so it is never presented as a newer observation.
+     */
+    peek?: () => Snapshot<T> | undefined;
+    /** The first load runs at once; only later key changes wait for [debounce] (map areas). */
+    leading?: boolean;
   } = {},
 ) {
-  const { active = true, interval = 0, debounce = 0, once = false, keepPrevious = false } = options;
+  const { active = true, interval = 0, debounce = 0, once = false, keepPrevious = false, peek, leading = false } = options;
+  const started = useRef(false);
   const completed = useRef("");
   const load = useRef(loader);
   load.current = loader;
+  const peekRef = useRef(peek);
+  peekRef.current = peek;
   const [state, setState] = useState<{
     key: string;
     data?: Snapshot<T>;
@@ -93,7 +103,14 @@ export function useRemote<T>(
       void run();
     };
     const first = () => {
-      timer = setTimeout(() => void run(), debounce);
+      const known = peekRef.current?.();
+      if (known)
+        setState((current) =>
+          current.key === key && current.data ? current : { key, data: known, loading: true, error: "" },
+        );
+      const wait = leading && !started.current ? 0 : debounce;
+      started.current = true;
+      timer = setTimeout(() => void run(), wait);
     };
     first();
     document.addEventListener("visibilitychange", resume);
@@ -107,9 +124,11 @@ export function useRemote<T>(
       window.removeEventListener("online", resume);
       window.removeEventListener("offline", resume);
     };
-  }, [key, active, interval, debounce, revision, once, keepPrevious]);
+  }, [key, active, interval, debounce, revision, once, keepPrevious, leading]);
+  // The render that switches keys already shows peeked data, before the effect stores it.
+  const peeked = state.key !== key && !keepPrevious && key && active ? peek?.() : undefined;
   return {
-    data: state.key === key || keepPrevious ? state.data : undefined,
+    data: state.key === key || keepPrevious ? state.data : peeked,
     loading: Boolean(key && active && (state.key !== key || state.loading)),
     error: state.key === key ? state.error : "",
     retry: () => setRevision((value) => value + 1),

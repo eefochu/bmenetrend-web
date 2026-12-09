@@ -2,6 +2,7 @@ import { emmaBoard, emmaTrip, isVolanId, railNumber } from "./emma";
 import { budapestParts, itinerary, routerLegKey } from "./planning/core";
 import { isLocalId, localBoard, localTrip } from "./local";
 import type { GeoPoint } from "~/lib/places";
+import { areaParams, STOP_REFERENCES, takeWarm, VEHICLE_REFERENCES, workerUrl } from "./warm";
 import {
   appStopId,
   array,
@@ -23,8 +24,7 @@ import {
   type Leg,
 } from "./model";
 
-export const WORKER_URL =
-  "https://bmenetrend-bkk-proxy.bmenetrend-backend.workers.dev";
+export { WORKER_URL } from "./worker-url";
 const TTL: Record<string, number> = {
   "stops-for-location": 300_000,
   search: 10_000,
@@ -68,6 +68,7 @@ const abort = () => new DOMException("Megszakítva", "AbortError");
 /** Forget cached answers, budgets and a Retry-After cooldown (tests; nothing in the app calls this). */
 export function resetTransport() {
   cache.clear();
+  seeds.clear();
   cacheSize = 0;
   pending.clear();
   requests = [];
@@ -127,9 +128,7 @@ export async function request(
 ): Promise<Row> {
   if (!(endpoint in TTL)) throw new TransitError("Nem támogatott kérés.");
   if (signal.aborted) throw abort();
-  const query = new URLSearchParams(
-    Object.entries(params).sort(([a], [b]) => a.localeCompare(b)),
-  );
+  const { query, url } = workerUrl(endpoint, params);
   const key = `${endpoint}?${query}`;
   let shared: PendingRequest | undefined;
   for (;;) {
@@ -162,10 +161,10 @@ export async function request(
     const timer = setTimeout(() => controller.abort(), 20_000);
     const promise = (async () => {
       try {
-        const response = await fetch(
-          `${WORKER_URL}/api/${endpoint}.json?${query}`,
-          { signal: controller.signal, cache: "no-store", credentials: "omit" },
-        );
+        const live = () =>
+          fetch(url, { signal: controller.signal, cache: "no-store", credentials: "omit" });
+        // The first map view's requests may already be running from the page entry (warm.ts).
+        const response = await (takeWarm(url)?.catch(live) ?? live());
         if (response.status === 429) {
           const value = response.headers.get("Retry-After") ?? "60";
           const seconds = /^\d+$/.test(value)
@@ -271,12 +270,7 @@ export async function stopsAt(
 ) {
   const root = await request(
     "stops-for-location",
-    {
-      lat: String(point.lat),
-      lon: String(point.lon),
-      radius: String(Math.min(5000, radius)),
-      includeReferences: "routes",
-    },
+    areaParams(point, radius, STOP_REFERENCES),
     signal,
   );
   const routes = parseRoutes(refs(root));
@@ -319,12 +313,7 @@ export async function vehiclesAt(
 ): Promise<Snapshot<Vehicle[]>> {
   const root = await request(
     "vehicles-for-location",
-    {
-      lat: String(point.lat),
-      lon: String(point.lon),
-      radius: String(Math.min(5000, radius)),
-      includeReferences: "routes,trips",
-    },
+    areaParams(point, radius, VEHICLE_REFERENCES),
     signal,
   );
   const routes = parseRoutes(refs(root));
@@ -411,12 +400,35 @@ export async function searchTransit(
   result.incomplete ||= incomplete;
   return result;
 }
+/**
+ * Recent Worker boards per stop and window, from single and batched requests (nearby, favourites), so
+ * opening a stop just shown in a list needs no second request and its last board appears at once.
+ * Snapshots keep the Worker's own timestamp; they are never presented as newer than they are.
+ */
+const seeds = new Map<string, Snapshot<Departure[]>>();
+const SEED_FRESH = 20_000;
+const SEED_SHOWN = 120_000;
+const seedKey = (stop: Stop, minutes: number) => `${stop.id}:${minutes}`;
+function seed(stop: Stop, minutes: number, value: Snapshot<Departure[]>) {
+  const key = seedKey(stop, minutes);
+  seeds.delete(key);
+  seeds.set(key, value);
+  while (seeds.size > 80) seeds.delete(seeds.keys().next().value!);
+}
+/** The last board loaded for [stop] within two minutes (placeholder while a fresh one loads), or undefined. */
+export function peekBoard(stop: Stop, minutes: number): Snapshot<Departure[]> | undefined {
+  const value = seeds.get(seedKey(stop, minutes));
+  return value && Date.now() - value.at < SEED_SHOWN ? value : undefined;
+}
+
 export async function board(
   stop: Stop,
   minutes: number,
   signal: AbortSignal,
 ): Promise<Snapshot<Departure[]>> {
   if (isLocalId(stop.id)) return localBoard(stop, minutes, signal);
+  const recent = seeds.get(seedKey(stop, minutes));
+  if (recent && Date.now() - recent.at < SEED_FRESH) return recent;
   if (stop.source === "EMMA" && stop.id.startsWith("emma:1:"))
     return emmaBoard(stop, minutes, signal);
   // TransitViewModel.fetchBoards: FUTÁR serves two hours and knows rural Volán stops (Császár, Kecskéd…)
@@ -461,7 +473,9 @@ async function workerBoard(
     },
     signal,
   );
-  return snapshot(root, boardRows(root, stop));
+  const result = snapshot(root, boardRows(root, stop));
+  seed(stop, minutes, result);
+  return result;
 }
 
 /**
@@ -520,6 +534,8 @@ export async function boards(
     );
     for (const stop of chunk) {
       const rows = root && ok.has(stop.rawId) ? boardRows(root, stop) : null;
+      // The same rows a single-stop request would give (same window, limit and references).
+      if (root && rows && (rows.length > 0 || !emmaServes(stop))) seed(stop, minutes, snapshot(root, rows));
       // An empty FUTÁR board is not final for MÁV and Volán stops; EMMA has their timetables.
       results.set(
         stop.id,
@@ -844,32 +860,65 @@ function positionSafe(stop: Stop) {
     Number.isFinite(stop.position.lon)
   );
 }
-export function rememberStops(stops: Stop[]) {
-  knownStops();
-  stops.forEach((stop) => {
-    catalogue!.delete(stop.id);
-    catalogue!.set(stop.id, stop);
-  });
-  let pinned = new Set<string>();
+let persistTimer: ReturnType<typeof setTimeout> | undefined;
+/** Writes the catalogue once the burst of map/trip/search results has settled, off the interaction path. */
+function persistCatalogue() {
+  if (persistTimer !== undefined) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = undefined;
+    const write = () => {
+      // Static stop metadata only, never persisted vehicle positions or predictions.
+      try {
+        localStorage.setItem(STOP_KEY, JSON.stringify([...catalogue!.values()]));
+      } catch {
+        /* private/full storage */
+      }
+    };
+    if (typeof requestIdleCallback === "function") requestIdleCallback(write, { timeout: 4_000 });
+    else write();
+  }, 1_500);
+}
+/** Writes a pending catalogue change now (page hide; tests). */
+export function flushStopCatalogue() {
+  if (persistTimer === undefined || !catalogue) return;
+  clearTimeout(persistTimer);
+  persistTimer = undefined;
   try {
-    const saved = object(
-      JSON.parse(localStorage.getItem("bmenetrend:preferences") ?? "{}"),
-    );
-    pinned = new Set(array(saved.favorites).map(string));
-  } catch {
-    /* corrupt preferences do not block map data */
-  }
-  while (catalogue!.size > 2500) {
-    const removable = [...catalogue!.keys()].find((id) => !pinned.has(id));
-    if (!removable) break;
-    catalogue!.delete(removable);
-  }
-  // Static stop metadata only, never persisted vehicle positions or predictions.
-  try {
-    localStorage.setItem(STOP_KEY, JSON.stringify([...catalogue!.values()]));
+    localStorage.setItem(STOP_KEY, JSON.stringify([...catalogue.values()]));
   } catch {
     /* private/full storage */
   }
+}
+if (typeof window !== "undefined") window.addEventListener("pagehide", flushStopCatalogue);
+export function rememberStops(stops: Stop[]) {
+  if (!stops.length) return;
+  knownStops();
+  let changed = false;
+  stops.forEach((stop) => {
+    const known = catalogue!.get(stop.id);
+    // Re-inserted either way, so recently seen stops are evicted last.
+    catalogue!.delete(stop.id);
+    catalogue!.set(stop.id, stop);
+    if (!known || JSON.stringify(known) !== JSON.stringify(stop)) changed = true;
+  });
+  if (!changed) return;
+  if (catalogue!.size > 2500) {
+    let pinned = new Set<string>();
+    try {
+      const saved = object(
+        JSON.parse(localStorage.getItem("bmenetrend:preferences") ?? "{}"),
+      );
+      pinned = new Set(array(saved.favorites).map(string));
+    } catch {
+      /* corrupt preferences do not block map data */
+    }
+    // Oldest first (insertion order), keeping favourites.
+    for (const id of catalogue!.keys()) {
+      if (catalogue!.size <= 2500) break;
+      if (!pinned.has(id)) catalogue!.delete(id);
+    }
+  }
+  persistCatalogue();
 }
 
 export async function routeDetails(

@@ -18,9 +18,15 @@ import {
   searchTransit,
   tripDetails,
   stopsAt,
+  vehiclesAt,
+  resetTransport,
   planTrip,
   knownStops,
+  flushStopCatalogue,
+  peekBoard,
 } from "../src/lib/transit/client";
+import { INITIAL_VIEW, queryArea } from "../src/lib/transit/query-area";
+import { warmInitialMap } from "../src/lib/transit/warm";
 import {
   emmaQuery,
   emmaVehicles,
@@ -357,6 +363,7 @@ describe("bounded production Worker client", () => {
     await stopsAt({ lat: 47.5, lon: 19.05 }, 20_000, signal());
     expect(String(mocked.mock.calls[0]?.[0])).toContain("radius=5000");
     expect(knownStops().find((s) => s.rawId === "BKK_saved")).toBeDefined();
+    flushStopCatalogue();
     expect(localStorage.getItem("bmenetrend:stop-catalogue:v1")).toContain(
       "Saved",
     );
@@ -423,6 +430,23 @@ describe("bounded production Worker client", () => {
     expect(result[0]).toHaveLength(1);
     expect(result[0]?.[0]?.stopId).toBe(stop.id);
     expect(result[1]).toBeNull();
+  });
+  test("a stop just boarded in a batch opens without a second request", async () => {
+    const day = Math.floor(Date.now() / 1000);
+    const seeded: Stop = { ...stop, id: "emma:BKK:seeded", rawId: "BKK_seeded" };
+    const mocked = fetchMock(async () =>
+      reply({
+        references: refs,
+        successfulStopIds: [seeded.rawId],
+        entry: { stopTimes: [{ tripId: "trip", stopId: seeded.rawId, departureTime: day + 300 }] },
+      }),
+    );
+    await boards([seeded], 30, signal());
+    expect(peekBoard(seeded, 30)?.value).toHaveLength(1);
+    expect(peekBoard(seeded, 60)).toBeUndefined();
+    const single = await board(seeded, 30, signal());
+    expect(single.value[0]?.stopId).toBe(seeded.id);
+    expect(mocked).toHaveBeenCalledTimes(1);
   });
   test("background polling leaves request budget for taps", async () => {
     // Timestamps in the past, so later tests in this process see an empty budget again.
@@ -602,5 +626,51 @@ describe("official MÁV GraphQL fallback", () => {
     } finally {
       clock.mockRestore();
     }
+  });
+});
+
+describe("map query areas", () => {
+  test("pans and zooms inside the query circle reuse it; leaving it snaps a new one", () => {
+    const first = queryArea(null, { lat: 47.4973, lon: 19.0402, radius: 1500 });
+    expect(first.lat).toBe(47.5);
+    expect(first.lon).toBe(19.04);
+    expect(first.radius).toBeGreaterThanOrEqual(2500);
+    expect(queryArea(first, { lat: 47.499, lon: 19.045, radius: 1000 })).toBe(first);
+    const moved = queryArea(first, { lat: 47.53, lon: 19.1, radius: 1500 });
+    expect(moved).not.toBe(first);
+    expect(moved.lat).toBe(47.53);
+    expect(queryArea(null, { lat: 47.5, lon: 19, radius: 5000 }).radius).toBe(5000);
+  });
+  test("zoomed-out views keep the capped query until a real pan", () => {
+    const wide = queryArea(null, { lat: 47.5, lon: 19, radius: 5000 });
+    expect(queryArea(wide, { lat: 47.505, lon: 19.005, radius: 5000 })).toBe(wide);
+    expect(queryArea(wide, { lat: 47.6, lon: 19, radius: 5000 })).not.toBe(wide);
+  });
+});
+
+describe("first map view warm-up", () => {
+  test("the page entry's stop and vehicle requests are reused by the map screen", async () => {
+    resetTransport();
+    const mocked = fetchMock(async (input) =>
+      reply(String(input).includes("vehicles-for-location") ? { list: [], references: refs } : { list: [], references: refs }),
+    );
+    // The page entry runs in a visible, online browser tab.
+    const globals = globalThis as Record<string, unknown>;
+    const saved = { window: globals.window, document: globals.document, navigator: globals.navigator };
+    Object.defineProperty(globalThis, "window", { configurable: true, value: {} });
+    Object.defineProperty(globalThis, "document", { configurable: true, value: { hidden: false } });
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: true } });
+    try {
+      warmInitialMap();
+    } finally {
+      for (const [name, value] of Object.entries(saved))
+        Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+    }
+    expect(mocked).toHaveBeenCalledTimes(2);
+    const area = queryArea(null, INITIAL_VIEW);
+    await stopsAt(area, area.radius, signal());
+    await vehiclesAt(area, area.radius, signal());
+    expect(mocked).toHaveBeenCalledTimes(2);
+    expect(String(mocked.mock.calls[0]?.[0])).toContain("stops-for-location.json?includeReferences=routes&lat=");
   });
 });
